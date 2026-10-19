@@ -7,6 +7,7 @@ C1_VENDOR_ID=0x17db
 C1_DEVICE_ID=0x0501
 C2_VENDOR_ID=0x1590
 C2_DEVICE_ID=0x0371
+C2_VF_DEVICE_ID=0x0372
 
 is_slingshot_device()
 {
@@ -21,7 +22,7 @@ is_slingshot_device()
 
     case ${vendor}:${device} in
         # Only Casssini 1 and 2 are currently supported
-        ${C1_VENDOR_ID}:${C1_DEVICE_ID} | ${C2_VENDOR_ID}:${C2_DEVICE_ID})
+        ${C1_VENDOR_ID}:${C1_DEVICE_ID} | ${C2_VENDOR_ID}:${C2_DEVICE_ID} | ${C2_VENDOR_ID}:${C2_VF_DEVICE_ID})
             retval=0
             ;;
         *)
@@ -38,6 +39,10 @@ slingshot_iommu_groups()
     local d=''
     local vendor=''
     local device=''
+
+    if [ ! -d /sys/kernel/iommu_groups ]; then
+        return 0
+    fi
 
     for g in $(find /sys/kernel/iommu_groups -mindepth 1 -maxdepth 1 -type d | sort -V); do
         for d in ${g}/devices/*; do

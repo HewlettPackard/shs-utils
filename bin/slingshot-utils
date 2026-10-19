@@ -33,6 +33,8 @@ hpcm_dev_managed=0
 declare -A devlist
 devlist[ss10_count]=0
 devlist[ss11_count]=0
+devlist[ss11_pf_count]=0
+devlist[ss11_vf_count]=0
 
 pkg_list_common="\
  libfabric\
@@ -178,6 +180,38 @@ grep_shallow_grab()
 
 ########################################################################
 
+is_cxi_vf()
+{
+    local dev=${1:?}
+    local prop="/sys/class/net/${dev}/device/properties/is_physfn"
+    local is_physfn=''
+
+    # The driver decides the function type at probe time (device ID on
+    # Cassini 2, BAR0 size on Cassini 1) and reports it in
+    # properties/is_physfn from SHS 15.0 on. That also covers a VF passed
+    # through to a VM, where no physfn link exists. Releases whose driver
+    # lacks the property do not support SR-IOV, so a device without it is
+    # a physical function; libcxi applies the same rule.
+    if [ ! -r "${prop}" ]
+    then
+        return 1
+    fi
+
+    is_physfn=$(cat "${prop}" 2>/dev/null)
+    case "${is_physfn}" in
+        0)
+            return 0
+            ;;
+        1)
+            return 1
+            ;;
+        *)
+            msg_debug '  %s: unexpected properties/is_physfn value "%s", treating as PF\n' "${dev}" "${is_physfn}"
+            return 1
+            ;;
+    esac
+}
+
 devlist_populate()
 {
     local rtn_name='devlist_populate'
@@ -212,10 +246,19 @@ devlist_populate()
                     devlist[ss11_count]=$((${devlist[ss11_count]}+1))
                     devlist[${dev},type]=ss11
                     devlist[${dev},sub_dev]=$(ls /sys/class/net/${dev}/device/cxi)
+                    if is_cxi_vf "${dev}"
+                    then
+                        devlist[${dev},is_vf]=1
+                        devlist[ss11_vf_count]=$((${devlist[ss11_vf_count]}+1))
+                    else
+                        devlist[${dev},is_vf]=0
+                        devlist[ss11_pf_count]=$((${devlist[ss11_pf_count]}+1))
+                    fi
                     ;;
                 DRIVER=mlx5_core)
                     devlist[ss10_count]=$((${devlist[ss10_count]}+1))
                     devlist[${dev},type]=ss10
+                    devlist[${dev},is_vf]=0
                     if type mst >/dev/null 2>&1
                     then
                         mst start >/dev/null
@@ -430,6 +473,28 @@ check_mac_address()
 
     msg_verbose 'checking for valid mac addresses for %s\n' ${device}
     dev_mac=$(ip -br link show ${device} | awk '{print $3}')
+    if [ "${devlist[${device},is_vf]:-0}" -eq 1 ]
+    then
+        msg_debug '  dev_mac=%s (SR-IOV VF)\n' "${dev_mac}"
+        case "${dev_mac}" in
+            '')
+                msg_warn 'MAC address for device %s not found\n' ${device}
+                ;;
+            00:00:00:00:00:00)
+                msg_warn 'MAC address for device %s is empty\n' ${device}
+                msg_diag 'Contact support for next steps to initialize the adapter with a valid MAC address\n'
+                ;;
+            [0-9a-zA-Z][26aAeE]:00:*)
+                msg_verbose 'LLDP neighbor and TLV checks skipped for SR-IOV VF %s\n' ${device}
+                ;;
+            *)
+                msg_warn 'device %s MAC address %s is not an AMA\n' ${device} ${dev_mac}
+                msg_diag 'Contact support for next steps.\n'
+                ;;
+        esac
+        return 0
+    fi
+
     neigh_mac=$(lldptool -n -i ${device} -t | grep MAC | head -n1 | awk '{print $2}')
     msg_debug '  dev_mac=%s\nneigh_mac=%s\n' "${dev_mac}" "${neigh_mac}"
     case "${dev_mac},${neigh_mac}" in
@@ -466,7 +531,7 @@ check_mac_address()
     esac
     if [ ${hpcm_dev_managed} -ne 0 ]
     then
-        msg_verbose 'No TLV info, system is HPCM'
+        msg_verbose 'No TLV info, system is HPCM\n'
     else
         # Check if advertised org-specific TLV matches adapter settings
         # Get TLV info, decode payload, and print payload's inet info
@@ -490,33 +555,53 @@ check_for_routing_rules()
     local LOCAL_INBOUND_DEV_LOOPBACK=$(ip rule | grep -oE "[0-9]+:.*\b([0-9]{1,3}\.){3}[0-9]{1,3}\b iif [a-zA-Z0-9]+ lookup local" | wc -l)
     local LOCAL_DEV_NETWORK_OUTBOUND=$(ip rule | grep -oE "[0-9]+:.*\b([0-9]{1,3}\.){3}[0-9]{1,3}\b lookup rt_hsn[0-9]" | wc -l)
     local NUMBER_OF_INTERFACES=$(ls /sys/class/net/ | grep hsn | wc -l)
+    # Targeted PF count (honours -i): decides whether the check runs at all.
+    local PF_COUNT=$(( ${devlist[ss11_pf_count]:-0} + ${devlist[ss10_count]:-0} ))
+    # System-wide PF count: the ip rules are host-wide, so the multi-interface
+    # inbound loopback rules are expected whenever the host has more than one
+    # PF hsn interface, whichever interfaces were targeted. VFs do not get
+    # those rules. Non-CXI hsn interfaces have no properties/is_physfn and
+    # count as PFs.
+    local HOST_PF_COUNT=0
+    local iface=''
+    for iface in /sys/class/net/hsn*
+    do
+        [ -e "${iface}" ] || continue
+        is_cxi_vf "$(basename "${iface}")" || HOST_PF_COUNT=$((HOST_PF_COUNT+1))
+    done
+
+    if [ ${NUMBER_OF_INTERFACES} -eq 0 ] || [ ${PF_COUNT} -eq 0 ]
+    then
+        msg_verbose 'Skipping slingshot-ifroute routing rule check (no PF hsn interfaces targeted)\n'
+        return 0
+    fi
 
     if [ ${LOCAL_ROUTE_LOOPBACK} -eq 0 ]
     then
-        msg_warn 'No local route loopback rules detected for hsn devices from slingshot-ifroute'
+        msg_warn 'No local route loopback rules detected for hsn devices from slingshot-ifroute\n'
         DIAG_RUN_SCRIPT=true
     fi
 
-    if [ ${NUMBER_OF_INTERFACES} -gt 1 ]
+    if [ ${HOST_PF_COUNT} -gt 1 ]
     then
-        # don't check if it only got one interface but do check if it has more than one interfaces
+        # don't check if the host has only one PF interface but do check if it has more than one PF interface
         if [ ${LOCAL_INBOUND_DEV_LOOPBACK} -eq 0 ]
         then
-            msg_warn 'No local route with inbound device loopback rules detected for hsn devices from slingshot-ifroute'
+            msg_warn 'No local route with inbound device loopback rules detected for hsn devices from slingshot-ifroute\n'
             DIAG_RUN_SCRIPT=true
         fi
     fi
 
     if [ ${LOCAL_DEV_NETWORK_OUTBOUND} -eq 0 ]
     then
-        msg_warn 'No local device egress routing rules detected for hsn devices from slingshot-ifroute'
+        msg_warn 'No local device egress routing rules detected for hsn devices from slingshot-ifroute\n'
         DIAG_RUN_SCRIPT=true
     fi
 
     if ${DIAG_RUN_SCRIPT}
     then
-        msg_diag 'slingshot routing rules for ingress/egress rules on interfaces has not been run'
-        msg_diag 'Recommendation: run the command slingshot-ifroute'
+        msg_diag 'slingshot routing rules for ingress/egress rules on interfaces has not been run\n'
+        msg_diag 'Recommendation: run the command slingshot-ifroute\n'
     fi
 }
 
@@ -766,8 +851,14 @@ check_cxi_status()
 {
     local dev=${1}
 
-    msg '%s[%s]:\n' "${devlist[${dev},sub_dev]}" "${dev}"
-    cxi_stat --device=${devlist[${dev},sub_dev]} --rates
+    if [ "${devlist[${dev},is_vf]:-0}" -eq 1 ]
+    then
+        msg '%s[%s] (VF):\n' "${devlist[${dev},sub_dev]}" "${dev}"
+        cxi_stat --device=${devlist[${dev},sub_dev]}
+    else
+        msg '%s[%s]:\n' "${devlist[${dev},sub_dev]}" "${dev}"
+        cxi_stat --device=${devlist[${dev},sub_dev]} --rates
+    fi
     msg '\n'
 }
 
@@ -915,7 +1006,7 @@ counters_cxi_telemetry()
 
     if [ -d /sys/class/net/${dev}/device/telemetry ]
     then
-        grep -E -e . -r /sys/class/net/${dev}/device/telemetry --exclude='ALL-in-binary' \
+        grep -s -E -e . -r /sys/class/net/${dev}/device/telemetry --exclude='ALL-in-binary' \
                 | sed -e 's,^.*/\([^/:]*\):\(.*\)$,\1: \2,g' \
                 | sort
     fi
@@ -1030,37 +1121,50 @@ slingshot_snapshot()
     then
         dkms_tree=/var/lib/dkms
     fi
-    dkms status --verbose >dkms/dkms-status.txt 2>dkms/dkms-status-errors.txt
-    (
-        cd "${dkms_tree}" || { echo "Failed to cd to ${dkms_tree}" >&2; exit 1; }
-        tar -cf ${snapshot_dir}/dkms/dkms-logs.tar \
-            --files-from=/dev/null \
-            $(find . -type d -name log)
-    )
-
-    dkms_dirs=$(cat dkms/dkms-status.txt | sed -e 's:,.*$::g' -e 's:/:-:g')
-    if [ -n "${dkms_dirs}" ]
+    if command -v dkms >/dev/null 2>&1 && [ -d "${dkms_tree}" ]
     then
-        if [ -f /etc/dkms/framework.conf ] && [ -r /etc/dkms/framework.conf ]
-        then
-            dkms_source_tree=$(. /etc/dkms/framework.conf ; echo ${source_tree})
-        fi
-        if [ -z "${dkms_source_tree}" ]
-        then
-            dkms_source_tree=/usr/src
-        fi
+        dkms status --verbose >dkms/dkms-status.txt 2>dkms/dkms-status-errors.txt
         (
-            cd "${dkms_source_tree}" || { echo "Failed to cd to ${dkms_source_tree}" >&2; exit 1; }
-            tar -cf ${snapshot_dir}/dkms/dkms-confs.tar \
+            cd "${dkms_tree}" || { echo "Failed to cd to ${dkms_tree}" >&2; exit 1; }
+            tar -cf ${snapshot_dir}/dkms/dkms-logs.tar \
                 --files-from=/dev/null \
-                $(find ${dkms_dirs} -type f -name "*.conf")
+                $(find . -type d -name log)
         )
+
+        dkms_dirs=$(cat dkms/dkms-status.txt | sed -e 's:,.*$::g' -e 's:/:-:g')
+        if [ -n "${dkms_dirs}" ]
+        then
+            if [ -f /etc/dkms/framework.conf ] && [ -r /etc/dkms/framework.conf ]
+            then
+                dkms_source_tree=$(. /etc/dkms/framework.conf ; echo ${source_tree})
+            fi
+            if [ -z "${dkms_source_tree}" ]
+            then
+                dkms_source_tree=/usr/src
+            fi
+            if [ -d "${dkms_source_tree}" ]
+            then
+                (
+                    cd "${dkms_source_tree}" || { echo "Failed to cd to ${dkms_source_tree}" >&2; exit 1; }
+                    tar -cf ${snapshot_dir}/dkms/dkms-confs.tar \
+                        --files-from=/dev/null \
+                        $(find ${dkms_dirs} -type f -name "*.conf")
+                )
+            fi
+        fi
+    else
+        printf 'dkms not installed or %s not present\n' "${dkms_tree}" >dkms/dkms-status.txt
     fi
 
     for dev in ${devlist[devices]}
     do
         mkdir -p ${dev}/device ${dev}/counters ${dev}/retry_handler
-        ethtool -m ${dev} >${dev}/ethtool_m 2>&1
+        if [ "${devlist[${dev},is_vf]:-0}" -eq 1 ]
+        then
+            printf 'Not applicable for SR-IOV VF\n' >${dev}/ethtool_m
+        else
+            ethtool -m ${dev} >${dev}/ethtool_m 2>&1
+        fi
         ethtool -i ${dev} >${dev}/ethtool_i 2>&1
         ethtool -k ${dev} >${dev}/ethtool_k 2>&1
         ethtool -l ${dev} >${dev}/ethtool_l 2>&1
@@ -1074,19 +1178,35 @@ slingshot_snapshot()
             sysfs_entry=/sys/class/net/${dev}/${ent}
             if [ ! -f ${sysfs_entry} ]
             then
-                msg_warn 'device=%s entry "%s" not available\n' ${dev} ${ent} >${dev}/${ent}
+                if [ "${devlist[${dev},is_vf]:-0}" -eq 1 ]
+                then
+                    printf 'device=%s entry "%s" not available\n' "${dev}" "${ent}" >${dev}/${ent}
+                else
+                    msg_warn 'device=%s entry "%s" not available\n' ${dev} ${ent} >${dev}/${ent}
+                fi
             else
                 cp ${sysfs_entry} ${dev}/${ent}
             fi
         done
 
-        firmware_version ${dev} >${dev}/firmware_version
-        firmware_config ${dev} >${dev}/firmware_config
+        if [ "${devlist[${dev},is_vf]:-0}" -eq 1 ]
+        then
+            printf 'Not applicable for SR-IOV VF\n' >${dev}/firmware_version
+            printf 'Not applicable for SR-IOV VF\n' >${dev}/firmware_config
+        else
+            firmware_version ${dev} >${dev}/firmware_version
+            firmware_config ${dev} >${dev}/firmware_config
+        fi
         lspci_vvv ${dev} >${dev}/lspci_vvv
         counters_statistics ${dev} >${dev}/counters/statistics
         counters_debug ${dev} >${dev}/counters/debug
 
-        dev_sriov ${dev} >${dev}/device/sriov
+        if [ "${devlist[${dev},is_vf]:-0}" -eq 1 ]
+        then
+            printf 'Not applicable for SR-IOV VF\n' >${dev}/device/sriov
+        else
+            dev_sriov ${dev} >${dev}/device/sriov
+        fi
 
         case ${devlist[${dev},DRIVER]} in
             mlx5_core)
@@ -1100,12 +1220,19 @@ slingshot_snapshot()
                 dev_properties ${dev} >${dev}/device/properties
                 mkdir -p ${dev}/retry_handler
                 counters_cxi_telemetry ${dev} >${dev}/counters/telemetry.txt
-                for ent in /run/cxi/${devlist[${dev},sub_dev]}/*
-                do
-                    # -a so that we pick up the config directory
-                    cp -a ${ent} ${dev}/retry_handler/${ent##*/}
-                done
-                journalctl --utc --unit=cxi_rh@${devlist[${dev},sub_dev]} >${dev}/retry_handler/log.txt
+                if [ "${devlist[${dev},is_vf]:-0}" -eq 1 ]
+                then
+                    printf 'Not applicable: %s is an SR-IOV VF (retry handler runs on host PF)\n' \
+                        "${devlist[${dev},sub_dev]}" >${dev}/retry_handler/log.txt
+                else
+                    for ent in /run/cxi/${devlist[${dev},sub_dev]}/*
+                    do
+                        [ -e "${ent}" ] || continue
+                        # -a so that we pick up the config directory
+                        cp -a ${ent} ${dev}/retry_handler/${ent##*/}
+                    done
+                    journalctl --utc --unit=cxi_rh@${devlist[${dev},sub_dev]} >${dev}/retry_handler/log.txt
+                fi
                 ;;
             *)
                 :
